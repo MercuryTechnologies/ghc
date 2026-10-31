@@ -646,3 +646,12 @@ test('T22859',
       # Allocation behaviour differs with the wasm backend so we get different output
       when(arch('wasm32'), skip)],
      compile_and_run, ['-with-rtsopts -A8K'])
+
+test('T27272',
+     [ req_target_smp
+     , omit_ghci
+     , omit_ways(['hpc'])
+     , pre_cmd('$PYTHON T27272_gen.py 200 > T27272_Lits.hs')
+     , extra_run_opts('+RTS -N3 -ki512 -kc1k -kb128 -RTS')
+     ],
+     multimod_compile_and_run, ['T27272', '-O -threaded -fno-prof-auto'])
