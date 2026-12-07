@@ -358,7 +358,7 @@ h2
       }
 
 -- RHS size: {terms: 34, types: 14, coercions: 0, joins: 0/1}
-$wg1 [InlPrag=NOINLINE, Dmd=LC(L,!P(L,L))]
+$wg1 [InlPrag=NOINLINE]
   :: GHC.Prim.Int# -> (# GHC.Prim.Int#, Int #)
 [LclId[StrictWorker([])],
  Arity=1,
@@ -390,13 +390,35 @@ $wg1
         1# -> (# 15#, lvl #)
       }
 
--- RHS size: {terms: 8, types: 9, coercions: 0, joins: 0/0}
+-- RHS size: {terms: 12, types: 12, coercions: 0, joins: 0/0}
+g1 [InlPrag=NOINLINE[final], Dmd=LC(S,!P(L,L))]
+  :: Int -> (Int, Int)
+[LclId,
+ Arity=1,
+ Str=<1!P(1L)>,
+ Cpr=1(1,),
+ Unf=Unf{Src=StableSystem, TopLvl=True,
+         Value=True, ConLike=True, WorkFree=True, Expandable=True,
+         Guidance=ALWAYS_IF(arity=1,unsat_ok=True,boring_ok=False)
+         Tmpl= \ (ds [Occ=Once1!, Dmd=S!P(SL)] :: Int) ->
+                 case ds of { GHC.Types.I# ww [Occ=Once1, Dmd=SL] ->
+                 case $wg1 ww of { (# ww [Occ=Once1], ww [Occ=Once1] #) ->
+                 (GHC.Types.I# ww, ww)
+                 }
+                 }}]
+g1
+  = \ (ds [Dmd=1!P(1L)] :: Int) ->
+      case ds of { GHC.Types.I# ww [Dmd=1L] ->
+      case $wg1 ww of { (# ww, ww #) -> (GHC.Types.I# ww, ww) }
+      }
+
+-- RHS size: {terms: 2, types: 0, coercions: 0, joins: 0/0}
 lvl :: (Int, Int)
 [LclId,
  Unf=Unf{Src=<vanilla>, TopLvl=True,
          Value=False, ConLike=False, WorkFree=False, Expandable=False,
-         Guidance=IF_ARGS [] 50 10}]
-lvl = case $wg1 2# of { (# ww, ww #) -> (GHC.Types.I# ww, ww) }
+         Guidance=IF_ARGS [] 20 0}]
+lvl = g1 lvl
 
 -- RHS size: {terms: 22, types: 16, coercions: 0, joins: 0/0}
 $wh1 [InlPrag=[2]] :: GHC.Prim.Int# -> Int

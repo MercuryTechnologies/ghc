@@ -337,7 +337,7 @@ simplLazyBind top_lvl is_rec (bndr,unf_se) (bndr1,env) (rhs,rhs_se)
 
         -- Simplify the RHS
         ; let rhs_cont = mkRhsStop (substTy body_env (exprType body))
-                                   is_rec (idDemandInfo bndr)
+                                   top_lvl is_rec (idDemandInfo bndr)
         ; (body_floats0, body0) <- {-#SCC "simplExprF" #-} simplExprF body_env body rhs_cont
 
         -- ANF-ise a constructor or PAP rhs
@@ -2437,7 +2437,17 @@ rebuildCall env (ArgInfo { ai_fun = fun, ai_args = rev_args, ai_rules = rules })
 -----------------------------------
 tryInlining :: SimplEnv -> Logger -> OutId -> SimplCont -> SimplM (Maybe OutExpr)
 tryInlining env logger var cont
-  | Just expr <- callSiteInline env logger var lone_variable arg_infos interesting_cont
+  -- has_rules is consulted only for a system-generated (wrapper) unfolding in a
+  -- CAF RHS, so only fetch the rule base then.
+  -- See Note [Do not inline wrappers into CAFs] in GHC.Core.Opt.Simplify.Inline
+  | RhsCtxt TopLevel _ <- interesting_cont
+  , CoreUnfolding { uf_src = src } <- idUnfolding var
+  , isStableSystemSource src
+  = do { rule_env <- getSimplRules
+       ; done (callSiteInline env logger (\f -> not (null (getRules rule_env f)))
+                              var lone_variable arg_infos interesting_cont) }
+
+  | Just expr <- callSiteInline env logger (const True) var lone_variable arg_infos interesting_cont
   = do { dump_inline expr cont
        ; return (Just expr) }
 
@@ -2445,6 +2455,9 @@ tryInlining env logger var cont
   = return Nothing
 
   where
+    done (Just expr) = do { dump_inline expr cont
+                          ; return (Just expr) }
+    done Nothing     = return Nothing
     (lone_variable, arg_infos, call_cont) = contArgs cont
     interesting_cont = interestingCallContext env call_cont
 
@@ -4634,8 +4647,8 @@ simplStableUnfolding env bind_cxt id rhs_ty id_arity unf
                   BC_Join _ cont    -> -- Binder is a join point
                                        -- See Note [Rules and unfolding for join points]
                                        simplJoinRhs unf_env id expr cont
-                  BC_Let _ is_rec -> -- Binder is not a join point
-                                     do { let cont = mkRhsStop rhs_ty is_rec topDmd
+                  BC_Let top_lvl is_rec -> -- Binder is not a join point
+                                     do { let cont = mkRhsStop rhs_ty top_lvl is_rec topDmd
                                            -- mkRhsStop: switch off eta-expansion at the top level
                                         ; expr' <- simplExprC unf_env expr cont
                                         ; return (eta_expand expr') }

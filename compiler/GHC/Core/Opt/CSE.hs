@@ -15,6 +15,8 @@ import GHC.Core.Utils   ( mkAltExpr
                         , exprIsTickedString
                         , stripTicksE, stripTicksT, mkTicks )
 import GHC.Core.FVs     ( exprFreeVars )
+import GHC.Core.Unfold  ( reboxingWrapperCallee )
+import GHC.Core.SimpleOpt ( defaultSimpleOpts, simpleOptExprWith )
 import GHC.Core.Type    ( tyConAppArgs )
 import GHC.Core
 import GHC.Utils.Outputable
@@ -447,13 +449,70 @@ cse_bind toplevel env_rhs env_body (in_id, in_rhs) out_id
     in (env_body , (out_id, mkLams params' out_body))
 
   | otherwise
-  = (env_body', (out_id'', out_rhs))
+  = (env_body'', (out_id'', out_rhs))
   where
     (env_body', out_id') = extendCSEnvWithBinding env_body  in_id out_id out_rhs cse_done
     (cse_done, out_rhs)  = try_for_cse env_rhs in_rhs
+
+    -- See Note [CSE for wrapper calls in CAFs]
+    env_body''
+      | isTopLevel toplevel
+      , not cse_done
+      , isId out_id'
+      , not (noCSE out_id')
+      , Just unfolded <- unfoldedWrapperCall env_body' out_rhs
+      = extendCSEnv env_body' unfolded (varToCoreExpr out_id')
+      | otherwise
+      = env_body'
     out_id'' | cse_done  = zapStableUnfolding $
                            delayInlining toplevel out_id'
              | otherwise = out_id'
+
+-- | If the expression is a saturated call of a re-boxing worker/wrapper wrapper
+-- (the kind that the Simplifier does not inline into a CAF), return the call
+-- with the wrapper's unfolding beta-reduced into it.
+-- See Note [CSE for wrapper calls in CAFs]
+unfoldedWrapperCall :: CSEnv -> OutExpr -> Maybe OutExpr
+unfoldedWrapperCall env rhs
+  | Just f <- app_head rhs     -- cheap test first: this runs on every top-level binding
+  , not (isDataConWrapId f)
+  , CoreUnfolding { uf_tmpl = tmpl, uf_src = src
+                  , uf_guidance = UnfWhen { ug_arity = arity } } <- idUnfolding f
+  , isStableSystemSource src
+  , Just _ <- reboxingWrapperCallee tmpl
+  , (_, args) <- collectArgs (stripTicksE tickishFloatable rhs)
+  , valArgCount args >= arity
+  = Just (simpleOptExprWith defaultSimpleOpts
+            (mkEmptySubst (substInScopeSet (cs_subst env)))
+            (tmpl `mkApps` args))
+  | otherwise
+  = Nothing
+  where
+    app_head (App e _)                     = app_head e
+    app_head (Tick t e) | tickishFloatable t = app_head e
+    app_head (Var f)                       = Just f
+    app_head _                             = Nothing
+
+{- Note [CSE for wrapper calls in CAFs]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The Simplifier does not inline a re-boxing worker/wrapper wrapper into the RHS
+of a CAF; see Note [Do not inline wrappers into CAFs] in
+GHC.Core.Opt.Simplify.Inline.  So we may have
+
+   lvl1 = T.unpackCStringAscii# lit          -- a CAF; wrapper not inlined
+   f = \x -> case x of
+               A -> case T.$wunpackCStringAscii# lit of (# a, b, c #) -> Text a b c
+               ...
+
+where the second occurrence came from a RULE that fired too late for
+float-out, and so is inside a lambda, with the wrapper inlined as usual.
+Before, the CAF had the wrapper inlined too, the two expressions were
+identical, and CSE replaced the one inside `f` by `lvl1`, so the Text was built
+once rather than on every call of `f`.  To keep that sharing, when we add a
+top-level binding `x = w args` (w a re-boxing wrapper, saturated) to the CSE
+map, we also add the call with w's unfolding beta-reduced, mapping to `x`.
+The two are equal, so this is always sound.
+-}
 
 delayInlining :: TopLevelFlag -> Id -> Id
 -- Add a NOINLINE[2] if the Id doesn't have an INLNE pragma already
