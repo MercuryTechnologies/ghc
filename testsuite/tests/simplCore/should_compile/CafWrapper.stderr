@@ -1,0 +1,2 @@
+pap = \ y -> case $wg pap1 y of { (# ww, ww1 #) -> MkT ww ww1 }
+caf = f caf1

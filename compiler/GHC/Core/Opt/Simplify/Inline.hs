@@ -29,7 +29,7 @@ import GHC.Core.FVs( exprFreeIds )
 import GHC.Types.Id
 import GHC.Types.Var.Env( InScopeSet, lookupInScope )
 import GHC.Types.Var.Set
-import GHC.Types.Basic  ( Arity, RecFlag(..), isActive )
+import GHC.Types.Basic  ( Arity, RecFlag(..), TopLevelFlag(..), UnfoldingSource, isActive, isStableSystemSource )
 import GHC.Utils.Logger
 import GHC.Utils.Misc
 import GHC.Utils.Outputable
@@ -94,22 +94,26 @@ StrictAnal.addStrictnessInfoToTopId
 
 callSiteInline :: SimplEnv
                -> Logger
+               -> (Id -> Bool)          -- Does this Id have rewrite rules (incl. built-in)?
+                                        -- Only consulted in a CAF RHS; see
+                                        -- Note [Do not inline wrappers into CAFs]
                -> Id                    -- The Id
                -> Bool                  -- True if there are no arguments at all (incl type args)
                -> [ArgSummary]          -- One for each value arg; True if it is interesting
                -> CallCtxt              -- True <=> continuation is interesting
                -> Maybe CoreExpr        -- Unfolding, if any
-callSiteInline env logger id lone_variable arg_infos cont_info
+callSiteInline env logger has_rules id lone_variable arg_infos cont_info
   = case idUnfolding id of
       -- idUnfolding checks for loop-breakers, returning NoUnfolding
       -- Things with an INLINE pragma may have an unfolding *and*
       -- be a loop breaker  (maybe the knot is not yet untied)
         CoreUnfolding { uf_tmpl = unf_template
                       , uf_cache = unf_cache
+                      , uf_src = src
                       , uf_guidance = guidance }
-          | active_unf -> tryUnfolding env logger id lone_variable
+          | active_unf -> tryUnfolding env logger has_rules id lone_variable
                                     arg_infos cont_info unf_template
-                                    unf_cache guidance
+                                    unf_cache guidance src
           | otherwise -> traceInline logger uf_opts id "Inactive unfolding:" (ppr id) Nothing
         NoUnfolding      -> Nothing
         BootUnfolding    -> Nothing
@@ -299,15 +303,18 @@ more/less inlining as needed on a per-module basis.
 
 -}
 
-tryUnfolding :: SimplEnv -> Logger -> Id -> Bool -> [ArgSummary] -> CallCtxt
-             -> CoreExpr -> UnfoldingCache -> UnfoldingGuidance
+tryUnfolding :: SimplEnv -> Logger -> (Id -> Bool) -> Id -> Bool -> [ArgSummary] -> CallCtxt
+             -> CoreExpr -> UnfoldingCache -> UnfoldingGuidance -> UnfoldingSource
              -> Maybe CoreExpr
-tryUnfolding env logger id lone_variable arg_infos
-             cont_info unf_template unf_cache guidance
+tryUnfolding env logger has_rules id lone_variable arg_infos
+             cont_info unf_template unf_cache guidance src
  = case guidance of
      UnfNever -> traceInline logger opts id str (text "UnfNever") Nothing
 
      UnfWhen { ug_arity = uf_arity, ug_unsat_ok = unsat_ok, ug_boring_ok = boring_ok }
+        | in_caf_rhs, n_val_args >= uf_arity, is_reboxing_wrapper
+              -- See Note [Do not inline wrappers into CAFs]
+        -> traceInline logger opts id str (text "Wrapper in CAF RHS: not inlining") Nothing
         | enough_args && (boring_ok || some_benefit || unfoldingVeryAggressive opts)
                 -- See Note [INLINE for small functions] (3)
         -> traceInline logger opts id str (mk_doc some_benefit empty True) (Just unf_template)
@@ -316,6 +323,19 @@ tryUnfolding env logger id lone_variable arg_infos
         where
           some_benefit = calc_some_benefit uf_arity True
           enough_args  = (n_val_args >= uf_arity) || (unsat_ok && n_val_args > 0)
+          in_caf_rhs | RhsCtxt TopLevel _ <- cont_info = True
+                     | otherwise                       = False
+          -- A wrapper that re-boxes its worker's result, where the call to the worker
+          -- could not reduce further (no rules, and inlining the worker could not
+          -- help either).  Checked last: it is the costly test.
+          is_reboxing_wrapper
+            = isStableSystemSource src && not (isDataConWrapId id)
+              && case reboxingWrapperCallee unf_template of
+                   Just w  -> not (has_rules w)
+                              && not (workerMayReduce (activeUnfolding (seMode env)) (any is_value_arg arg_infos) w)
+                   Nothing -> False
+          is_value_arg ValueArg = True
+          is_value_arg _        = False
 
      UnfIfGoodArgs { ug_args = arg_discounts, ug_res = res_discount, ug_size = size }
         | isJoinId id, small_enough         -> inline_join_point
@@ -413,7 +433,7 @@ tryUnfolding env logger id lone_variable arg_infos
               ValAppCtxt -> True                           -- Note [Cast then apply]
               RuleArgCtxt -> uf_arity > 0  -- See Note [RHS of lets]
               DiscArgCtxt -> uf_arity > 0  -- Note [Inlining in ArgCtxt]
-              RhsCtxt NonRecursive | is_inline
+              RhsCtxt _ NonRecursive | is_inline
                           -> uf_arity > 0  -- See Note [RHS of lets]
               _other      -> False         -- See Note [Nested functions]
 
@@ -451,6 +471,98 @@ for the) RecFlag in RhsCtxt
 We inline only if `f` has an `UnfWhen` guidance.  I found that being more eager
 led to fruitless inlining.  See Note [Seq is boring] wrinkle (SB1) in
 GHC.Core.Opt.Simplify.Utils.
+
+Note [Do not inline wrappers into CAFs]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Consider a Text literal, which after RULES and float-out becomes a CAF
+
+   lvl1 :: Addr#
+   lvl1 = "hello"#
+   lvl2 :: Text
+   lvl2 = unpackCStringAscii# lvl1
+
+`unpackCStringAscii#` has a worker/wrapper split with a CPR'd result, so
+its wrapper is   \a -> case $wunpackCStringAscii# a of (# x, y, z #) -> Text x y z
+Being in the RHS of a non-recursive let (RhsCtxt, Note [RHS of lets]) is
+enough to make the call "interesting", so we used to inline the wrapper:
+
+   lvl2 = case $wunpackCStringAscii# lvl1 of (# x, y, z #) -> Text x y z
+
+That is a pure loss.  A CAF is evaluated at most once and what it stores is
+the boxed value, so the CPR unboxing saves nothing; and nothing can scrutinise
+through the `case` (it is not a value, so it does not expose a constructor to
+other bindings, which is the point of Note [RHS of lets]).  But the code is
+bigger: the CAF now needs a return continuation, a heap check and a GC-retry
+path to re-box the result, roughly 180 bytes of AArch64 code per literal,
+compared with a plain tail call to the wrapper.  In a large application with
+many thousands of Text literals (and other CPR'd calls floated to top level)
+this adds up to several percent of all code.
+
+So in tryUnfolding we do not inline a /re-boxing wrapper/ when the call is in
+the RHS of a /top-level/ thunk, i.e. the call context is (RhsCtxt TopLevel _).
+A re-boxing wrapper is a system-generated stable unfolding (StableSystemSrc)
+whose template, after lambdas and argument-unboxing cases, calls a function and
+re-boxes its result in a data constructor (reboxingWrapperCallee), and the
+function it calls has no rewrite rules (including built-in ones).
+RhsCtxt reaches only non-lambda RHSs (the body of a lambda is simplified in a
+boring context).  We record top-level-ness in RhsCtxt for exactly this purpose.
+
+We also require the call to be saturated (n_val_args >= uf_arity).  A
+non-lambda RHS is not necessarily a thunk: an unsaturated call
+    $fReadT1 = parens1 @T $fReadT2      -- parens1 has arity 3
+is a partial application, i.e. a function.  Inlining the wrapper there (with
+unsat_ok) is what lets the binding be eta-expanded into a real function that
+calls the worker directly; refusing it would add a wrapper call to /every/
+call of $fReadT1, not just once.  A saturated call of a re-boxing wrapper, by
+contrast, is never a value, so the binding really is a CAF.
+
+Wrinkles:
+* CSE.  Not inlining the wrapper into the CAF means the CAF's RHS no longer
+  looks like an inlined copy of the same call elsewhere (e.g. inside a lambda,
+  produced by a RULE after float-out), so CSE could no longer replace that copy
+  by the CAF, losing sharing.  CSE compensates; see
+  Note [CSE for wrapper calls in CAFs] in GHC.Core.Opt.CSE.
+* Data constructor wrappers ($WK, for strict fields) also have a
+  StableSystemSrc unfolding, but we must still inline them: with evaluated
+  arguments `x = $WK a b` becomes a static constructor application, so no CAF
+  at all.  Hence the `not (isDataConWrapId id)` in tryUnfolding.
+* The shape test matters.  Other StableSystemSrc unfoldings must still be
+  inlined into CAFs: e.g. a dictionary function `$fEq1G = \d -> C:Eq1 (..d..)`
+  turns `$dEq1 = $fEq1G $fEq1F` into a static dictionary, which then lets
+  method selection and specialisation go through (testsuite T12600 lost its
+  unboxed worker when we refused all StableSystemSrc unfoldings), and
+  specialisations of INLINE numeric functions fold constants (T5298).
+* The "no rules" test matters too.  `fromInteger @Int` has a re-boxing wrapper
+  around `integerToInt#`, which has built-in constant-folding rules; inlining
+  it in `lvl = fromInteger 0` gives `lvl = I# 0#`, a static value rather than
+  a CAF (T5298 lost a worker's unboxed result without this).  tryInlining
+  fetches the rule base only when it may be needed: for a StableSystemSrc
+  unfolding in a CAF RHS.
+* Likewise, we do inline the wrapper if inlining the /worker/ next might
+  reduce the call (workerMayReduce): the worker has an active, inlinable
+  unfolding (so not NOINLINE) and either its body is already a value, or the
+  call passes a known value (ValueArg).
+  Examples (found by comparing Core with and without this patch):
+    - aeson has  $wtoJSONKeyText = \f -> (# \x -> .. f x .., \x -> .. f x .. #)
+      In  `lvl = toJSONKeyText g`  inlining wrapper and worker gives a static
+      `ToJSONKeyText lam1 lam2` with functions specialised to `g`; refusing
+      would leave a CAF plus generic closures costing something on every call.
+    - nofib's pic has  `r = rangeSize (l1, u)`  with constant bounds; the
+      specialised worker constant-folds to 256, so the array code that uses
+      `r` sees a literal instead of reading a CAF.
+  The workers that matter most here (e.g. $wunpackCStringAscii#) have no
+  unfolding at all, so they are still refused.  At worst (the worker turns
+  out not to inline) this is just the behaviour we had before.
+* We leave user INLINE unfoldings alone.  Refusing those in CAF RHSs
+  (an experiment) made code /bigger/: inlining them often exposes a value,
+  turning a CAF into static data.
+* Runtime cost: one extra call/return when the CAF is first entered; nothing
+  when it is used again.
+* Known limitation: in a recursive group of CAFs that diverges, e.g.
+      lvl = case ds of (a, _) -> a;   ds = genRand lvl     -- nofib gamteb
+  inlining the wrapper lets demand analysis see the strict worker and collapse
+  the group to a bottoming CAF; with the wrapper call left in place the dead
+  code stays (about 1 KB there).  It is never run.
 
 Note [Inlining join points]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~

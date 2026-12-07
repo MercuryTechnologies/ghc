@@ -32,7 +32,8 @@ module GHC.Core.Unfold (
         updateCaseThreshold, updateReportPrefix,
 
         inlineBoringOk, calcUnfoldingGuidance,
-        uncondInlineJoin
+        uncondInlineJoin,
+        reboxingWrapperCallee, workerMayReduce
     ) where
 
 import GHC.Prelude
@@ -48,7 +49,7 @@ import GHC.Types.Id
 import GHC.Types.Literal
 import GHC.Types.Id.Info
 import GHC.Types.RepType ( isZeroBitTy )
-import GHC.Types.Basic  ( Arity, RecFlag )
+import GHC.Types.Basic  ( Arity, RecFlag, TopLevelFlag )
 import GHC.Types.ForeignCall
 import GHC.Types.Tickish
 
@@ -168,7 +169,10 @@ nonTriv _       = True
 
 data CallCtxt
   = BoringCtxt
-  | RhsCtxt RecFlag     -- Rhs of a let-binding; see Note [RHS of lets]
+  | RhsCtxt TopLevelFlag RecFlag
+                        -- Rhs of a let-binding; see Note [RHS of lets]
+                        -- TopLevel <=> the RHS of a top-level thunk (CAF);
+                        -- see Note [Do not inline wrappers into CAFs]
   | DiscArgCtxt         -- Argument of a function with non-zero arg discount
   | RuleArgCtxt         -- We are somewhere in the argument of a function with rules
 
@@ -183,7 +187,7 @@ instance Outputable CallCtxt where
   ppr CaseCtxt    = text "CaseCtxt"
   ppr ValAppCtxt  = text "ValAppCtxt"
   ppr BoringCtxt  = text "BoringCtxt"
-  ppr (RhsCtxt ir)= text "RhsCtxt" <> parens (ppr ir)
+  ppr (RhsCtxt tl ir)= text "RhsCtxt" <> parens (ppr tl <> comma <+> ppr ir)
   ppr DiscArgCtxt = text "DiscArgCtxt"
   ppr RuleArgCtxt = text "RuleArgCtxt"
 
@@ -1079,3 +1083,64 @@ sizeN :: Int -> ExprSize
 
 sizeZero = SizeIs 0 emptyBag 0
 sizeN n  = SizeIs n emptyBag 0
+
+-- | Does this unfolding look like a CPR worker/wrapper wrapper: after its
+-- lambdas, argument-unboxing cases and absent-argument lets, does it call a
+-- function and re-box the result in a data constructor?  If so, return the
+-- function it calls (the worker).
+--   \x -> case x of I# x# -> case $wf x# of (# a, b #) -> K a b
+-- See Note [Do not inline wrappers into CAFs]
+reboxingWrapperCallee :: CoreExpr -> Maybe Id
+reboxingWrapperCallee = go
+  where
+    go (Lam _ e)   = go e
+    go (Cast e _)  = go e
+    go (Tick _ e)  = go e
+    go (Let _ e)   = go e
+    go (Case scrut _ _ [Alt _ _ rhs])
+      | is_var scrut              = go rhs    -- argument unboxing
+      | Just w <- callee scrut
+      , is_con rhs                = Just w    -- call the worker, re-box
+    go _ = Nothing
+
+    is_var (Var _)      = True
+    is_var (Cast e _)   = is_var e
+    is_var (Tick _ e)   = is_var e
+    is_var _            = False
+
+    callee e = case collectArgs (stripCasts e) of
+                 (Var f, args) | not (isDataConWorkId f), any isValArg args -> Just f
+                 _                                                          -> Nothing
+
+    is_con e = case collectArgs (stripCasts e) of
+                 (Var k, _) -> isDataConWorkId k
+                 _          -> False
+
+    stripCasts (Cast e _) = stripCasts e
+    stripCasts (Tick _ e) = stripCasts e
+    stripCasts e          = e
+
+-- | Could inlining this worker (after its re-boxing wrapper) reduce the call
+-- any further?  Only if the worker has an active, inlinable unfolding and either
+--   * its body, under its lambdas, is already a value
+--     (e.g. @\f -> (# \x -> .., \x -> .. #)@), or
+--   * the call passes a known value (a constructor application, literal, ..),
+--     which the worker might scrutinise or constant-fold, e.g. @rangeSize (0,15)@.
+--     (Argument discounts are no guide here: the worker usually takes unboxed
+--     arguments and folds them with primop rules, which earn no discount.)
+-- If not, the call is opaque and inlining the wrapper into a CAF only adds code.
+-- See Note [Do not inline wrappers into CAFs]
+workerMayReduce :: (Id -> Bool)  -- ^ Is this Id's unfolding active?
+                -> Bool          -- ^ Does the call have a 'ValueArg' argument?
+                -> Id            -- ^ The worker
+                -> Bool
+workerMayReduce is_active has_value_arg w
+  | is_active w
+  , CoreUnfolding { uf_tmpl = tmpl, uf_guidance = guidance } <- idUnfolding w
+  = case guidance of
+      UnfNever                          -> False
+      UnfWhen {}                        -> True
+      UnfIfGoodArgs {}                  -> has_value_arg
+                                           || exprIsHNF (snd (collectBinders tmpl))
+  | otherwise
+  = False

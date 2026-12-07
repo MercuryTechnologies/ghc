@@ -422,9 +422,9 @@ argInfoExpr fun rev_args
 mkBoringStop :: OutType -> SimplCont
 mkBoringStop ty = Stop ty BoringCtxt topSubDmd
 
-mkRhsStop :: OutType -> RecFlag -> Demand -> SimplCont
+mkRhsStop :: OutType -> TopLevelFlag -> RecFlag -> Demand -> SimplCont
 -- See Note [RHS of lets] in GHC.Core.Unfold
-mkRhsStop ty is_rec bndr_dmd = Stop ty (RhsCtxt is_rec) (subDemandIfEvaluated bndr_dmd)
+mkRhsStop ty top_lvl is_rec bndr_dmd = Stop ty (RhsCtxt top_lvl is_rec) (subDemandIfEvaluated bndr_dmd)
 
 mkLazyArgStop :: OutType -> ArgInfo -> SimplCont
 mkLazyArgStop ty fun_info = Stop ty (lazyArgContext fun_info) arg_sd
@@ -433,7 +433,7 @@ mkLazyArgStop ty fun_info = Stop ty (lazyArgContext fun_info) arg_sd
 
 -------------------
 contIsRhs :: SimplCont -> Maybe RecFlag
-contIsRhs (Stop _ (RhsCtxt is_rec) _) = Just is_rec
+contIsRhs (Stop _ (RhsCtxt _ is_rec) _) = Just is_rec
 contIsRhs (CastIt { sc_cont = k })    = contIsRhs k   -- For f = e |> co, treat e as Rhs context
 contIsRhs _                           = Nothing
 
@@ -879,7 +879,7 @@ strictArgContext (ArgInfo { ai_encl = encl_rules, ai_discs = discs })
 -- Use this for strict arguments
   | encl_rules                = RuleArgCtxt
   | disc:_ <- discs, disc > 0 = DiscArgCtxt  -- Be keener here
-  | otherwise                 = RhsCtxt NonRecursive
+  | otherwise                 = RhsCtxt NotTopLevel NonRecursive
       -- Why RhsCtxt?  if we see f (g x), and f is strict, we
       -- want to be a bit more eager to inline g, because it may
       -- expose an eval (on x perhaps) that can be eliminated or
@@ -899,7 +899,7 @@ interestingCallContext env cont
       | not (seCaseCase env)         = BoringCtxt -- See Note [No case of case is boring]
       | [Alt _ bs _] <- alts
       , all isDeadBinder bs
-      , not (isDeadBinder case_bndr) = RhsCtxt NonRecursive -- See Note [Seq is boring]
+      , not (isDeadBinder case_bndr) = RhsCtxt NotTopLevel NonRecursive -- See Note [Seq is boring]
       | otherwise                    = CaseCtxt
 
 

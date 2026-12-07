@@ -1,6 +1,6 @@
 Considering inlining: foo
   arg infos [ValueArg]
-  interesting continuation RhsCtxt(NonRecursive)
+  interesting continuation RhsCtxt(<TopLevel>, NonRecursive)
   some_benefit True
   is exp: True
   is work-free: True
@@ -20,7 +20,7 @@ Inactive unfolding: foo1
 Inactive unfolding: foo1
 Considering inlining: foo
   arg infos []
-  interesting continuation RhsCtxt(NonRecursive)
+  interesting continuation RhsCtxt(<TopLevel>, NonRecursive)
   some_benefit False
   is exp: True
   is work-free: True

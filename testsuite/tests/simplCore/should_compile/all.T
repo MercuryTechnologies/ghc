@@ -133,6 +133,10 @@ test('T7088', normal, compile, [''])
 test('T6082-RULE', normal, compile, [''])
 test('T7165', [], makefile_test, ['T7165'])
 test('T7287', normal, compile, [''])
+test('CafWrapper', [only_ways(['optasm']), grep_errmsg(r'^(caf|pap)\b')], compile, ['-ddump-simpl -dsuppress-uniques -dsuppress-all -dno-typeable-binds'])
+test('CafWrapperCSE', [only_ways(['optasm']), grep_errmsg(r'(Google|Wise) ->')], compile, ['-package text -ddump-simpl -dsuppress-uniques -dsuppress-all -dno-typeable-binds'])
+test('CafWrapperValue', [extra_files(['CafWrapperValue_A.hs']), only_ways(['optasm']), grep_errmsg(r'^key\b')], multimod_compile, ['CafWrapperValue', '-v0 -ddump-simpl -dsuppress-uniques -dsuppress-all -dno-typeable-binds'])
+test('CafWrapperArg', [extra_files(['CafWrapperArg_A.hs']), only_ways(['optasm']), grep_errmsg(r'^n\b')], multimod_compile, ['CafWrapperArg', '-v0 -ddump-simpl -dsuppress-uniques -dsuppress-all -dno-typeable-binds'])
 test('T7360', only_ways(['optasm']), compile, ['-ddump-simpl -dsuppress-uniques -dsuppress-ticks'])
 test('T5366',
      normal,
