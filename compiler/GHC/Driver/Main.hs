@@ -48,8 +48,10 @@ module GHC.Driver.Main
     , Messager, batchMsg, batchMultiMsg
     , HscBackendAction (..), HscRecompStatus (..)
     , initModDetails
+    , compileWholeCoreBindings
     , initWholeCoreBindings
     , loadIfaceByteCode
+    , loadIfaceByteCodeLazy
     , hscMaybeWriteIface
     , hscCompileCmmFile
 
@@ -106,6 +108,7 @@ module GHC.Driver.Main
     , hscAddSptEntries
     , writeInterfaceOnlyMode
     , loadByteCode
+    , genModDetails
     ) where
 
 import GHC.Prelude
@@ -341,6 +344,7 @@ newHscEnvWithHUG top_dir top_dynflags cur_unit home_unit_graph = do
                   , hsc_FC             = fc_var
                   , hsc_type_env_vars  = emptyKnotVars
                   , hsc_interp         = Nothing
+                  , hsc_linkables      = linkablesDefault
                   , hsc_unit_env       = unit_env
                   , hsc_plugins        = emptyPlugins
                   , hsc_hooks          = emptyHooks
@@ -827,7 +831,7 @@ hscRecompStatus
   = do
     let
         msg what = case mHscMessage of
-          Just hscMessage -> hscMessage hsc_env mod_index what (ModuleNode [] mod_summary)
+          Just hscMessage -> hscMessage hsc_env mod_index what (ModuleNode [] (ModuleNodeCompile mod_summary))
           Nothing -> return ()
 
     -- First check to see if the interface file agrees with the
@@ -1057,6 +1061,27 @@ loadIfaceByteCode hsc_env iface location type_env =
       if_time <- modificationTimeIfExists (ml_hi_file location)
       time <- maybe getCurrentTime pure if_time
       return $! Linkable time (mi_module iface) parts
+
+loadIfaceByteCodeLazy ::
+  HscEnv ->
+  ModIface ->
+  ModLocation ->
+  TypeEnv ->
+  IO (Maybe Linkable)
+loadIfaceByteCodeLazy hsc_env iface location type_env =
+  case iface_core_bindings iface location of
+    Nothing -> return Nothing
+    Just wcb -> do
+      Just <$> compile wcb
+  where
+    compile decls = do
+      ~(bcos, fos) <- unsafeInterleaveIO $ compileWholeCoreBindings hsc_env type_env decls
+      linkable $ BCOs bcos :| [DotO fo ForeignObject | fo <- fos]
+
+    linkable parts = do
+      if_time <- modificationTimeIfExists (ml_hi_file location)
+      time <- maybe getCurrentTime pure if_time
+      return $!Linkable time (mi_module iface) parts
 
 -- | If the 'Linkable' contains Core bindings loaded from an interface, replace
 -- them with a lazy IO thunk that compiles them to bytecode and foreign objects,
@@ -2900,10 +2925,10 @@ jsCodeGen hsc_env srcspan i this_mod stg_binds_with_deps binding_id = do
 
   -- Take lock for the actual work.
   (dep_linkables, dep_units) <- modifyLoaderState interp $ \pls -> do
-    let link_opts = initLinkDepsOpts hsc_env
 
     -- Find what packages and linkables are required
-    deps <- getLinkDeps link_opts interp pls srcspan needed_mods
+    linkables <- hsc_linkables hsc_env hsc_env pls
+    deps <- linkablesGet linkables srcspan needed_mods
     -- We update the LinkerState even if the JS interpreter maintains its linker
     -- state independently to load new objects here.
 
